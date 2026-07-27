@@ -1,0 +1,156 @@
+"""
+FASE 2 (LIMPIEZA) Y FASE 3 (ALMACENAMIENTO EN ORACLE)
+===================================================
+1. Carga los archivos crudos CSV de YouTube, X y TikTok.
+2. Homogeneiza las columnas y asigna la red social exacta.
+3. Limpia duplicados, valores nulos y caracteres especiales.
+4. Conecta con Oracle Database y realiza la persistencia de los datos.
+"""
+
+import os
+import pandas as pd
+import oracledb
+
+# Configuración de archivos de entrada
+ARCHIVOS_ENTRADA = {
+    "youtube": "youtube_raw.csv",
+    "twitter": "twitter_raw.csv",
+    "tiktok": "tiktok_raw.csv"
+}
+
+ARCHIVO_CONSOLIDADO = "datos_limpios_totales.csv"
+
+# ==========================================
+# CONFIGURACIÓN DE TU BASE DE DATOS ORACLE
+# ==========================================
+DB_USER = "system"                 # Tu usuario de Oracle
+DB_PASSWORD = "MiClave2026"        # Tu contraseña real de Oracle
+DB_DSN = "localhost:1521/xepdb1"   # Tu servicio de Oracle
+
+def limpiar_y_unificar():
+    print("Iniciando la Fase 2: Limpieza y Estandarización...")
+    lista_dfs = []
+
+    for fuente, archivo in ARCHIVOS_ENTRADA.items():
+        if os.path.exists(archivo):
+            try:
+                df = pd.read_csv(archivo)
+                print(f" -> Procesando {archivo} ({len(df)} filas encontradas)...")
+                
+                temp_df = pd.DataFrame()
+                
+                # Estandarizar según la fuente y asignar la red social limpia
+                if fuente == "youtube":
+                    temp_df["id_publicacion"] = df["id_publicacion"]
+                    temp_df["autor"] = df["autor"]
+                    temp_df["texto_contenido"] = df["texto_contenido"]
+                    temp_df["fecha_creacion"] = pd.Timestamp.today().strftime('%Y-%m-%d')
+                    temp_df["hashtag_origen"] = df["hashtag_origen"] if "hashtag_origen" in df.columns else "youtube"
+                    temp_df["red_social"] = "youtube"  # Identificador claro
+                    
+                elif fuente == "twitter":
+                    temp_df["id_publicacion"] = [f"tw_{i}" for i in range(len(df))]
+                    temp_df["autor"] = "Usuario_X"
+                    temp_df["texto_contenido"] = df["texto"]
+                    temp_df["fecha_creacion"] = pd.Timestamp.today().strftime('%Y-%m-%d')
+                    temp_df["hashtag_origen"] = df["hashtag"] if "hashtag" in df.columns else "twitter"
+                    temp_df["red_social"] = "twitter"  # Identificador claro
+                    
+                elif fuente == "tiktok":
+                    temp_df["id_publicacion"] = df["video_id"] if "video_id" in df.columns else [f"tk_{i}" for i in range(len(df))]
+                    temp_df["autor"] = df["author_username"] if "author_username" in df.columns else "Usuario_TikTok"
+                    temp_df["texto_contenido"] = df["video_description"] if "video_description" in df.columns else "Sin descripción"
+                    temp_df["fecha_creacion"] = pd.Timestamp.today().strftime('%Y-%m-%d')
+                    temp_df["hashtag_origen"] = fuente
+                    temp_df["red_social"] = "tiktok"  # Identificador claro
+                
+                lista_dfs.append(temp_df)
+            except Exception as e:
+                print(f" -> Error al procesar {archivo}: {e}")
+        else:
+            print(f" -> Advertencia: No se encontró el archivo {archivo}. Se omite.")
+
+    if not lista_dfs:
+        print("No hay datos para procesar.")
+        return None
+
+    # Concatenar todos los dataframes en uno solo
+    df_global = pd.concat(lista_dfs, ignore_index=True)
+
+    # Limpieza general de datos
+    df_global.dropna(subset=["texto_contenido"], inplace=True)
+    df_global.drop_duplicates(subset=["texto_contenido"], inplace=True)
+    df_global["texto_contenido"] = df_global["texto_contenido"].str.replace('\n', ' ', regex=True)
+
+    # Guardar CSV limpio intermedio
+    df_global.to_csv(ARCHIVO_CONSOLIDADO, index=False, encoding="utf-8")
+    print(f"Limpieza finalizada con éxito. Datos guardados en {ARCHIVO_CONSOLIDADO} ({len(df_global)} registros limpios).")
+    
+    return df_global
+
+
+def guardar_en_oracle(df):
+    if df is None or df.empty:
+        print("No hay datos limpios para almacenar en Oracle.")
+        return
+
+    print("\nIniciando la Fase 3: Almacenamiento en Oracle Database...")
+    try:
+        conexion = oracledb.connect(user=DB_USER, password=DB_PASSWORD, dsn=DB_DSN)
+        cursor = conexion.cursor()
+
+        # Limpiamos la tabla anterior para volver a insertar con la nueva columna limpia
+        try:
+            cursor.execute("DROP TABLE publicaciones_raw")
+            conexion.commit()
+        except:
+            pass
+
+        # Volvemos a crear la tabla incluyendo la columna 'red_social'
+        cursor.execute("""
+            CREATE TABLE publicaciones_raw (
+                id NUMBER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                id_publicacion VARCHAR2(100),
+                autor VARCHAR2(150),
+                texto_contenido CLOB,
+                fecha_creacion DATE,
+                hashtag_origen VARCHAR2(50),
+                red_social VARCHAR2(50)
+            )
+        """)
+        conexion.commit()
+
+        sql_insert = """
+            INSERT INTO publicaciones_raw (id_publicacion, autor, texto_contenido, fecha_creacion, hashtag_origen, red_social)
+            VALUES (:1, :2, :3, TO_DATE(:4, 'YYYY-MM-DD'), :5, :6)
+        """
+        
+        tuplas = [
+            (
+                str(row["id_publicacion"]),
+                str(row["autor"]),
+                str(row["texto_contenido"]),
+                str(row["fecha_creacion"]),
+                str(row["hashtag_origen"]),
+                str(row["red_social"])
+            )
+            for _, row in df.iterrows()
+        ]
+
+        cursor.executemany(sql_insert, tuplas)
+        conexion.commit()
+        
+        print(f"¡Éxito! Se insertaron {len(tuplas)} registros correctamente con su red social clasificada.")
+
+    except Exception as e:
+        print(f"Error al conectar o insertar en Oracle: {e}")
+    finally:
+        if 'conexion' in locals():
+            cursor.close()
+            conexion.close()
+            print("Conexión a Oracle cerrada.")
+
+
+if __name__ == "__main__":
+    df_limpio = limpiar_y_unificar()
+    guardar_en_oracle(df_limpio)
